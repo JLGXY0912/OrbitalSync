@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use walkdir::WalkDir;
+pub mod store;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct FileEntry {
