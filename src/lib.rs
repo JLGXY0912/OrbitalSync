@@ -9,6 +9,7 @@ use walkdir::WalkDir;
 pub mod merge;
 pub mod store;
 pub mod version;
+pub mod frame;
 
 use crate::store::ObjectStore;
 use crate::version::VersionVector;
