@@ -4,7 +4,11 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use walkdir::WalkDir;
+
 pub mod store;
+pub mod version;
+
+use crate::store::ObjectStore;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct FileEntry {
@@ -107,9 +111,34 @@ pub fn load_manifest(path: &Path) -> std::io::Result<Manifest> {
     serde_json::from_str(&json).map_err(std::io::Error::other)
 }
 
+pub fn index_directory(root: &Path, store_root: &Path) -> std::io::Result<Manifest> {
+    let manifest = scan_directory(root)?;
+    let store = ObjectStore::new(store_root);
+
+    std::fs::create_dir_all(store_root)?;
+
+    for entry in &manifest.files {
+        let source = root.join(&entry.path);
+        let stored_hash = store.put_file(&source)?;
+
+        if stored_hash != entry.sha256 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("file changed while indexing: {}", entry.path),
+            ));
+        }
+    }
+
+    save_manifest(&store_root.join("manifest.json"), &manifest)?;
+
+    Ok(manifest)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{load_manifest, save_manifest, sha256_file, FileEntry, Manifest};
+    use super::{
+        index_directory, load_manifest, save_manifest, sha256_file, FileEntry, Manifest,
+    };
     use tempfile::tempdir;
 
     #[test]
@@ -168,5 +197,26 @@ mod tests {
         let path = dir.path().join("missing.json");
 
         assert!(load_manifest(&path).is_err());
+    }
+
+    #[test]
+    fn index_directory_stores_objects_and_manifest() {
+        let source_dir = tempdir().unwrap();
+        let store_dir = tempdir().unwrap();
+
+        std::fs::create_dir_all(source_dir.path().join("notes")).unwrap();
+        std::fs::write(source_dir.path().join("notes/a.txt"), b"hello").unwrap();
+        std::fs::write(source_dir.path().join("b.txt"), b"hello").unwrap();
+
+        let manifest = index_directory(source_dir.path(), store_dir.path()).unwrap();
+        assert_eq!(manifest.files.len(), 2);
+
+        let loaded = load_manifest(&store_dir.path().join("manifest.json")).unwrap();
+        assert_eq!(manifest, loaded);
+
+        let object_count = std::fs::read_dir(store_dir.path().join("objects"))
+            .unwrap()
+            .count();
+        assert_eq!(object_count, 1);
     }
 }
