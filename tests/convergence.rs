@@ -1,5 +1,4 @@
 use orbitalsync::merge::merge_manifests;
-use orbitalsync::version::VersionVector;
 use orbitalsync::{ContentRef, FileEntry, Manifest, MANIFEST_SCHEMA_VERSION};
 use std::collections::BTreeMap;
 

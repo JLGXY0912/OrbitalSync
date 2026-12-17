@@ -10,6 +10,10 @@ pub mod merge;
 pub mod store;
 pub mod version;
 pub mod frame;
+pub mod protocol;
+pub mod net;
+
+
 
 use crate::store::ObjectStore;
 use crate::version::VersionVector;
