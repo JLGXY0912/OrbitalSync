@@ -12,7 +12,7 @@ pub mod version;
 pub mod frame;
 pub mod protocol;
 pub mod net;
-
+pub mod apply;
 
 
 use crate::store::ObjectStore;
