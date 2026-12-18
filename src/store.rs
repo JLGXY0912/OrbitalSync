@@ -1,8 +1,15 @@
 use crate::sha256_file;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
+
+pub fn is_valid_sha256(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 #[derive(Debug, Clone)]
 pub struct ObjectStore {
@@ -62,12 +69,69 @@ impl ObjectStore {
             }
         }
     }
+
+    pub fn put_verified_reader<R: Read>(
+        &self,
+        reader: &mut R,
+        expected_hash: &str,
+        expected_size: u64,
+    ) -> io::Result<()> {
+        if !is_valid_sha256(expected_hash) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid object hash: {expected_hash}"),
+            ));
+        }
+
+        fs::create_dir_all(&self.objects_dir)?;
+        let mut temp = NamedTempFile::new_in(&self.objects_dir)?;
+
+        let copied = {
+            let mut limited = (&mut *reader).take(expected_size);
+            io::copy(&mut limited, temp.as_file_mut())?
+        };
+
+        if copied != expected_size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "expected {expected_size} bytes for object {expected_hash}, got {copied}"
+                ),
+            ));
+        }
+
+        temp.as_file_mut().sync_all()?;
+        let actual_hash = sha256_file(temp.path())?;
+        if actual_hash != expected_hash {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("object hash mismatch: expected {expected_hash}, got {actual_hash}"),
+            ));
+        }
+
+        let target = self.object_path(expected_hash);
+        if target.is_file() {
+            return Ok(());
+        }
+
+        match temp.persist(&target) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                if target.is_file() {
+                    Ok(())
+                } else {
+                    Err(err.error)
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::ObjectStore;
     use std::fs;
+    use std::io::Cursor;
     use tempfile::tempdir;
 
     const HELLO_SHA256: &str =
@@ -114,5 +178,44 @@ mod tests {
         let source = store_dir.path().join("missing.txt");
 
         assert!(store.put_file(&source).is_err());
+    }
+
+    #[test]
+    fn put_verified_reader_stores_matching_object() {
+        let store_dir = tempdir().unwrap();
+        let store = ObjectStore::new(store_dir.path());
+        let mut reader = Cursor::new(b"hello");
+
+        store
+            .put_verified_reader(&mut reader, HELLO_SHA256, 5)
+            .unwrap();
+
+        assert!(store.contains(HELLO_SHA256));
+        assert_eq!(fs::read(store.object_path(HELLO_SHA256)).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn put_verified_reader_rejects_mismatched_hash() {
+        let store_dir = tempdir().unwrap();
+        let store = ObjectStore::new(store_dir.path());
+        let wrong_hash = "0".repeat(64);
+        let mut reader = Cursor::new(b"hello");
+
+        assert!(store
+            .put_verified_reader(&mut reader, &wrong_hash, 5)
+            .is_err());
+        assert!(!store.contains(&wrong_hash));
+    }
+
+    #[test]
+    fn put_verified_reader_rejects_truncated_object() {
+        let store_dir = tempdir().unwrap();
+        let store = ObjectStore::new(store_dir.path());
+        let mut reader = Cursor::new(b"hi");
+
+        assert!(store
+            .put_verified_reader(&mut reader, HELLO_SHA256, 5)
+            .is_err());
+        assert!(!store.contains(HELLO_SHA256));
     }
 }

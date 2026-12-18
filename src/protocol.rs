@@ -1,4 +1,5 @@
 use crate::frame::{read_frame, write_frame};
+use crate::Manifest;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
@@ -11,6 +12,18 @@ pub enum Message {
         protocol_version: u32,
         device_id: String,
     },
+    Manifest {
+        manifest: Manifest,
+    },
+    NeedObjects {
+        hashes: Vec<String>,
+    },
+    /// Object header. Its raw bytes follow this JSON frame on the same stream.
+    Object {
+        sha256: String,
+        size: u64,
+    },
+    ObjectsDone,
     Error {
         message: String,
     },
@@ -55,5 +68,29 @@ mod tests {
 
         let mut reader = Cursor::new(encoded);
         assert!(receive_message(&mut reader).is_err());
+    }
+
+    #[test]
+    fn object_transfer_messages_round_trip() {
+        let messages = [
+            Message::NeedObjects {
+                hashes: vec!["a".repeat(64)],
+            },
+            Message::Object {
+                sha256: "b".repeat(64),
+                size: 42,
+            },
+            Message::ObjectsDone,
+        ];
+
+        let mut encoded = Vec::new();
+        for message in &messages {
+            send_message(&mut encoded, message).unwrap();
+        }
+
+        let mut reader = Cursor::new(encoded);
+        for message in messages {
+            assert_eq!(receive_message(&mut reader).unwrap(), message);
+        }
     }
 }
