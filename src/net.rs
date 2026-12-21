@@ -2,10 +2,14 @@ use crate::merge::merge_manifests;
 use crate::protocol::{receive_message, send_message, Message, PROTOCOL_VERSION};
 use crate::store::{is_valid_sha256, ObjectStore};
 use crate::Manifest;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+
+type HmacSha256 = Hmac<Sha256>;
 
 pub fn handshake_client(stream: &mut TcpStream, local_device_id: &str) -> io::Result<String> {
     send_message(
@@ -66,6 +70,218 @@ pub fn handshake_server(stream: &mut TcpStream, local_device_id: &str) -> io::Re
         },
     )?;
 
+    Ok(remote_device_id)
+}
+
+fn auth_payload(role: &str, client_id: &str, server_id: &str, nonce: &str) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(role.as_bytes());
+    data.push(0);
+    data.extend_from_slice(client_id.as_bytes());
+    data.push(0);
+    data.extend_from_slice(server_id.as_bytes());
+    data.push(0);
+    data.extend_from_slice(nonce.as_bytes());
+    data
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn auth_proof(
+    token: &str,
+    role: &str,
+    client_id: &str,
+    server_id: &str,
+    nonce: &str,
+) -> io::Result<String> {
+    let mut mac = HmacSha256::new_from_slice(token.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid HMAC key"))?;
+    mac.update(&auth_payload(role, client_id, server_id, nonce));
+    let bytes = mac.finalize().into_bytes();
+
+    Ok(bytes.iter().map(|byte| format!("{:02x}", *byte)).collect())
+}
+
+pub fn authenticate_client(
+    stream: &mut TcpStream,
+    local_device_id: &str,
+    remote_device_id: &str,
+    token: &str,
+) -> io::Result<()> {
+    if token.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "access token must not be empty",
+        ));
+    }
+
+    let nonce = match receive_message(stream)? {
+        Message::AuthChallenge { nonce } => nonce,
+        Message::Error { message } => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected auth challenge, got: {other:?}"),
+            ));
+        }
+    };
+
+    let proof = auth_proof(
+        token,
+        "client",
+        local_device_id,
+        remote_device_id,
+        &nonce,
+    )?;
+    send_message(stream, &Message::AuthResponse { proof })?;
+
+    let server_proof = match receive_message(stream)? {
+        Message::AuthResponse { proof } => proof,
+        Message::Error { message } => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected auth response, got: {other:?}"),
+            ));
+        }
+    };
+
+    let expected = auth_proof(
+        token,
+        "server",
+        local_device_id,
+        remote_device_id,
+        &nonce,
+    )?;
+
+    if !constant_time_eq(server_proof.as_bytes(), expected.as_bytes()) {
+        let _ = send_message(
+            stream,
+            &Message::Error {
+                message: "server authentication failed".to_string(),
+            },
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "server authentication failed",
+        ));
+    }
+
+    Ok(())
+}
+
+pub fn authenticate_server(
+    stream: &mut TcpStream,
+    local_device_id: &str,
+    remote_device_id: &str,
+    token: &str,
+) -> io::Result<()> {
+    if token.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "access token must not be empty",
+        ));
+    }
+
+    let nonce = uuid::Uuid::new_v4().to_string();
+    send_message(stream, &Message::AuthChallenge { nonce: nonce.clone() })?;
+
+    let client_proof = match receive_message(stream)? {
+        Message::AuthResponse { proof } => proof,
+        Message::Error { message } => {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expected auth response, got: {other:?}"),
+            ));
+        }
+    };
+
+    let expected_client = auth_proof(
+        token,
+        "client",
+        remote_device_id,
+        local_device_id,
+        &nonce,
+    )?;
+
+    if !constant_time_eq(client_proof.as_bytes(), expected_client.as_bytes()) {
+        let _ = send_message(
+            stream,
+            &Message::Error {
+                message: "authentication failed".to_string(),
+            },
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "authentication failed",
+        ));
+    }
+
+    let server_proof = auth_proof(
+        token,
+        "server",
+        remote_device_id,
+        local_device_id,
+        &nonce,
+    )?;
+    send_message(
+        stream,
+        &Message::AuthResponse {
+            proof: server_proof,
+        },
+    )?;
+
+    Ok(())
+}
+
+pub fn authenticated_handshake_client(
+    stream: &mut TcpStream,
+    local_device_id: &str,
+    token: &str,
+) -> io::Result<String> {
+    if token.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "access token must not be empty",
+        ));
+    }
+
+    let remote_device_id = handshake_client(stream, local_device_id)?;
+    authenticate_client(stream, local_device_id, &remote_device_id, token)?;
+    Ok(remote_device_id)
+}
+
+pub fn authenticated_handshake_server(
+    stream: &mut TcpStream,
+    local_device_id: &str,
+    token: &str,
+) -> io::Result<String> {
+    if token.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "access token must not be empty",
+        ));
+    }
+
+    let remote_device_id = handshake_server(stream, local_device_id)?;
+    authenticate_server(stream, local_device_id, &remote_device_id, token)?;
     Ok(remote_device_id)
 }
 
@@ -289,6 +505,7 @@ pub fn exchange_missing_objects_server(
 #[cfg(test)]
 mod tests {
     use super::{
+        authenticated_handshake_client, authenticated_handshake_server,
         exchange_manifests_client, exchange_manifests_server, exchange_missing_objects_client,
         exchange_missing_objects_server, handshake_client, handshake_server,
     };
@@ -366,6 +583,48 @@ mod tests {
                 message: format!("unsupported protocol version: {}", PROTOCOL_VERSION + 1)
             }
         );
+        assert!(server.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn authenticated_handshake_accepts_matching_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            authenticated_handshake_server(&mut stream, "server-device", "shared-token").unwrap()
+        });
+
+        let mut client_stream = TcpStream::connect(address).unwrap();
+        let remote = authenticated_handshake_client(
+            &mut client_stream,
+            "client-device",
+            "shared-token",
+        )
+        .unwrap();
+
+        assert_eq!(remote, "server-device");
+        assert_eq!(server.join().unwrap(), "client-device");
+    }
+
+    #[test]
+    fn authenticated_handshake_rejects_wrong_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            authenticated_handshake_server(&mut stream, "server-device", "server-token")
+        });
+
+        let mut client_stream = TcpStream::connect(address).unwrap();
+        assert!(authenticated_handshake_client(
+            &mut client_stream,
+            "client-device",
+            "client-token",
+        )
+        .is_err());
         assert!(server.join().unwrap().is_err());
     }
 

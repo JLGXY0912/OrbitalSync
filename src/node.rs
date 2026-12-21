@@ -1,6 +1,7 @@
-use crate::load_or_create_device_id;
 use crate::protocol::PROTOCOL_VERSION;
-use crate::sync::{sync_client_on_stream, sync_server_on_stream};
+use crate::sync::{
+    sync_client_on_stream_with_device_id, sync_server_on_stream_with_device_id,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -37,6 +38,8 @@ pub fn run_node(
     root: &Path,
     store_root: &Path,
     share_id: &str,
+    device_id: &str,
+    access_token: &str,
     tcp_port: u16,
     udp_port: u16,
     announce_targets: &[SocketAddr],
@@ -45,6 +48,13 @@ pub fn run_node(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "share id must not be empty",
+        ));
+    }
+
+    if access_token.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "access token must not be empty",
         ));
     }
 
@@ -61,8 +71,6 @@ pub fn run_node(
             format!("not a directory: {}", root.display()),
         ));
     }
-
-    let device_id = load_or_create_device_id(store_root)?;
 
     let tcp_listener = TcpListener::bind(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -82,7 +90,7 @@ pub fn run_node(
     let announcement = Announcement {
         protocol_version: PROTOCOL_VERSION,
         share_id: share_id.to_string(),
-        device_id: device_id.clone(),
+        device_id: device_id.to_string(),
         tcp_port,
     };
     let announcement_payload = serde_json::to_vec(&announcement).map_err(io::Error::other)?;
@@ -109,8 +117,6 @@ pub fn run_node(
         loop {
             match tcp_listener.accept() {
                 Ok((mut stream, peer_addr)) => {
-                    // Windows 上 accept() 得到的流会继承监听器的非阻塞状态，
-                    // 而同步协议是按阻塞读写设计的。
                     if let Err(err) = stream.set_nonblocking(false) {
                         eprintln!("failed to set blocking mode for {peer_addr}: {err}");
                         continue;
@@ -119,7 +125,13 @@ pub fn run_node(
                     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
                     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
-                    match sync_server_on_stream(&mut stream, root, store_root) {
+                    match sync_server_on_stream_with_device_id(
+                        &mut stream,
+                        root,
+                        store_root,
+                        device_id,
+                        access_token,
+                    ) {
                         Ok(manifest) => eprintln!(
                             "incoming sync from {peer_addr}: {} manifest entries",
                             manifest.files.len()
@@ -150,7 +162,7 @@ pub fn run_node(
 
                     if announcement.protocol_version != PROTOCOL_VERSION
                         || announcement.share_id != share_id
-                        || announcement.device_id == device_id
+                        || announcement.device_id.as_str() == device_id
                         || announcement.tcp_port == 0
                     {
                         continue;
@@ -179,8 +191,6 @@ pub fn run_node(
                         || err.kind() == io::ErrorKind::ConnectionAborted
                         || err.raw_os_error() == Some(10054) =>
                 {
-                    // Windows 会把 ICMP port unreachable 报告成 UDP ConnectionReset。
-                    // 广播到暂时没有监听者的端口时很常见，不影响后续发现。
                     continue;
                 }
                 Err(err) => {
@@ -202,7 +212,7 @@ pub fn run_node(
         }
 
         for (peer_id, peer) in peers.iter_mut() {
-            if device_id.as_str() >= peer_id.as_str() {
+            if device_id >= peer_id.as_str() {
                 continue;
             }
 
@@ -221,7 +231,13 @@ pub fn run_node(
                     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
                     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
-                    match sync_client_on_stream(&mut stream, root, store_root) {
+                    match sync_client_on_stream_with_device_id(
+                        &mut stream,
+                        root,
+                        store_root,
+                        device_id,
+                        access_token,
+                    ) {
                         Ok(manifest) => eprintln!(
                             "outbound sync with {address}: {} manifest entries",
                             manifest.files.len()

@@ -15,6 +15,7 @@ pub mod net;
 pub mod apply;
 pub mod sync;
 pub mod node;
+pub mod config;
 
 
 use crate::store::ObjectStore;

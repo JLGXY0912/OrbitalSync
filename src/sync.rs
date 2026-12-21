@@ -1,7 +1,8 @@
 use crate::apply::apply_manifest;
 use crate::net::{
+    authenticated_handshake_client, authenticated_handshake_server,
     exchange_manifests_client, exchange_manifests_server, exchange_missing_objects_client,
-    exchange_missing_objects_server, handshake_client, handshake_server,
+    exchange_missing_objects_server,
 };
 use crate::store::ObjectStore;
 use crate::{index_directory, load_or_create_device_id, save_manifest, Manifest};
@@ -13,11 +14,22 @@ pub fn sync_client_on_stream(
     stream: &mut TcpStream,
     root: &Path,
     store_root: &Path,
+    access_token: &str,
+) -> io::Result<Manifest> {
+    let device_id = load_or_create_device_id(store_root)?;
+    sync_client_on_stream_with_device_id(stream, root, store_root, &device_id, access_token)
+}
+
+pub fn sync_client_on_stream_with_device_id(
+    stream: &mut TcpStream,
+    root: &Path,
+    store_root: &Path,
+    device_id: &str,
+    access_token: &str,
 ) -> io::Result<Manifest> {
     let local_manifest = index_directory(root, store_root)?;
-    let device_id = load_or_create_device_id(store_root)?;
 
-    handshake_client(stream, &device_id)?;
+    authenticated_handshake_client(stream, device_id, access_token)?;
     let merged_manifest = exchange_manifests_client(stream, &local_manifest)?;
 
     let store = ObjectStore::new(store_root);
@@ -33,11 +45,22 @@ pub fn sync_server_on_stream(
     stream: &mut TcpStream,
     root: &Path,
     store_root: &Path,
+    access_token: &str,
+) -> io::Result<Manifest> {
+    let device_id = load_or_create_device_id(store_root)?;
+    sync_server_on_stream_with_device_id(stream, root, store_root, &device_id, access_token)
+}
+
+pub fn sync_server_on_stream_with_device_id(
+    stream: &mut TcpStream,
+    root: &Path,
+    store_root: &Path,
+    device_id: &str,
+    access_token: &str,
 ) -> io::Result<Manifest> {
     let local_manifest = index_directory(root, store_root)?;
-    let device_id = load_or_create_device_id(store_root)?;
 
-    handshake_server(stream, &device_id)?;
+    authenticated_handshake_server(stream, device_id, access_token)?;
     let merged_manifest = exchange_manifests_server(stream, &local_manifest)?;
 
     let store = ObjectStore::new(store_root);
@@ -76,7 +99,13 @@ mod tests {
 
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            sync_server_on_stream(&mut stream, &server_root, &server_store_root).unwrap()
+            sync_server_on_stream(
+                &mut stream,
+                &server_root,
+                &server_store_root,
+                "test-access-token",
+            )
+            .unwrap()
         });
 
         let mut client_stream = TcpStream::connect(address).unwrap();
@@ -84,6 +113,7 @@ mod tests {
             &mut client_stream,
             client_dir.path(),
             client_store_dir.path(),
+            "test-access-token",
         )
         .unwrap();
 

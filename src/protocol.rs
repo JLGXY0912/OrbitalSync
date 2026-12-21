@@ -3,7 +3,7 @@ use crate::Manifest;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -11,6 +11,12 @@ pub enum Message {
     Hello {
         protocol_version: u32,
         device_id: String,
+    },
+    AuthChallenge {
+        nonce: String,
+    },
+    AuthResponse {
+        proof: String,
     },
     Manifest {
         manifest: Manifest,
@@ -81,6 +87,28 @@ mod tests {
                 size: 42,
             },
             Message::ObjectsDone,
+        ];
+
+        let mut encoded = Vec::new();
+        for message in &messages {
+            send_message(&mut encoded, message).unwrap();
+        }
+
+        let mut reader = Cursor::new(encoded);
+        for message in messages {
+            assert_eq!(receive_message(&mut reader).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn auth_messages_round_trip() {
+        let messages = [
+            Message::AuthChallenge {
+                nonce: "nonce-1".to_string(),
+            },
+            Message::AuthResponse {
+                proof: "proof-1".to_string(),
+            },
         ];
 
         let mut encoded = Vec::new();
